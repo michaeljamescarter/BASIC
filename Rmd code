@@ -1,0 +1,2275 @@
+---
+title: "BASIC endotypes"
+author: "JH AND MJC"
+date: "2024-05-29"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## INTRODUCTION
+
+
+## METHODS
+
+# Loading packages required
+```{r, echo=FALSE}
+library(tidyr)
+library(Biobase)
+library(cluster)
+library(limma)
+library(ggfortify)
+library(fansi)
+library(RCircos)
+library(lumi)
+library(arrayQualityMetrics)
+library(colormap)
+library(stringr)
+library(purrr)
+library(factoextra)
+library(dendextend)
+library(caret)
+library(plotly)
+library(nestedcv)
+library(pROC)
+library(MASS)
+library(SepstratifieR)
+library(illuminaHumanv4.db)
+library(scales)
+library(fgsea)
+library(ggsurvfit)
+library(survminer)
+library(survival)
+library(gtsummary)
+library(tidycmprsk)
+
+library(rsample)
+library(ranger)
+library(parsnip)
+library(tune)
+library(workflows)
+library(yardstick)
+
+```
+
+# Reading in data
+
+```{r, echo=FALSE}
+rm(list=ls())
+
+## Clinical data
+setwd("[Directory]")
+
+pss_demo <- read.csv("/[Directory]/BASIC PSS/PSSdemo_Feb24.csv")
+pss_demo2 <- read.csv("/[Directory]/BASIC PSS/PSSdemo2_Mar24.csv")
+pss_pim2 <- read.csv("/[Directory]/BASIC PSS/PSSpim_Feb24.csv")
+pss_score <- read.csv("/[Directory]/BASIC PSS/PSSscore_Feb24.csv")
+pss_wcc <- read.csv("/[Directory]/BASIC_array_endotypes/BASIC endotypes manuscript/Data/BASIC_CRP_WCC.csv")
+pss_dates <- read.csv("/[Directory]/BASIC_array_endotypes/BASIC endotypes manuscript/Data/BASIC_data_dates.csv")
+
+pss <- merge(pss_demo, pss_demo2, by = "Study.ID")
+pss <- merge(pss, pss_pim2, by = "Study.ID")
+pss <- merge(pss, pss_score, by = "Study.ID")
+pss <- merge(pss, pss_wcc, by = "Study.ID")
+pss <- merge(pss, pss_dates, by = "Study.ID")
+
+# Patients on whom outcome noted
+pss$outcome <- as.factor(pss$X..PICU.discharge.status)
+pss$outcome[pss$Study.ID =="BAS1140"] <- "Discharged alive"
+pss <- pss[pss$outcome !="",]
+pss$outcome <- factor(pss$outcome, levels = c("Discharged alive", "Died"))
+
+# # Adding outcome for vent ≥30 days
+# pss$outcome_vent <- "Ventilation <30 days"
+# pss$outcome_vent[pss$Ventilator.free.days.at.day.30 ==0] <- "Ventilation >=30 days"
+# pss$outcome_vent[pss$outcome =="Died"] <- "Died"
+# pss$outcome_vent <- as.factor(pss$outcome_vent)
+# pss$outcome_vent <- factor(pss$outcome_vent, levels = c("Ventilation <30 days", "Ventilation >=30 days", "Died"))
+# table(pss$outcome_vent, exclude = F)
+# 
+# pss$outcome_vent_num <- NA
+# pss$outcome_vent_num[pss$outcome_vent =="Ventilation <30 days"] <- 0
+# pss$outcome_vent_num[pss$outcome_vent =="Ventilation >=30 days"] <- 1
+# pss$outcome_vent_num[pss$outcome_vent =="Died"] <- 2
+# 
+# pss$outcome_vent_bin <- NA
+# pss$outcome_vent_bin[pss$outcome_vent =="Ventilation <30 days"] <- 0
+# pss$outcome_vent_bin[pss$outcome_vent =="Ventilation >=30 days"] <- 1
+# pss$outcome_vent_bin[pss$outcome_vent =="Died"] <- 1
+
+```
+
+```{r pressure, echo=FALSE}
+## Array data
+
+# Import
+setwd("/[Directory]")
+
+files.list <- list.files(path = "/[Directory]/BASIC_array_endotypes/BASIC endotypes manuscript/Raw data/", pattern = NULL, all.files = FALSE, full.names = TRUE, recursive = FALSE, ignore.case = FALSE, include.dirs = FALSE, no.. = FALSE)
+
+# Compiling with Lumi QC and log2 transformation
+compiled.batch <- lumiR.batch(files.list, convertNuID = FALSE, lib.mapping = NULL, detectionTh = 0.05, QC = TRUE, transform = c('log2'), sampleInfoFile = NULL, verbose = TRUE)
+
+# Normalisation with robust spline normalisation
+compiled.batch.rsn <- lumiN(compiled.batch, method = "rsn")
+# save(compiled.batch.rsn, file = "compiled.batch.rsn.Rdata")
+
+# compiled.batch.rsn <- load("/[Directory]/BASIC_array_endotypes/BASIC endotypes manuscript/Data/compiled.batch.rsn.Rdata")
+
+## pulling out probes that have non zero expression data 
+
+exp.set <- exprs(compiled.batch.rsn)
+
+presentCount <- detectionCall(compiled.batch)
+batch.N <- exp.set[presentCount > 0,]
+probeList <- rownames(compiled.batch)
+
+e.set <- batch.N
+
+e.set.df <- as.data.frame(e.set)
+
+new_order = sort(colnames(e.set))
+e.set <- e.set[, new_order]
+
+e.set_colnames <- colnames(e.set)
+e.set_colnames <- gsub("IC ", "", as.character(e.set_colnames))
+
+colnames(e.set) <- e.set_colnames
+  
+## pulling out data samples for which we did not have data way back at the start of the BSC project 
+
+# e.set <- e.set[,-c(103,320)]
+```
+# Supplementary Figure. Quality control of microarray data 
+```{r pressure, echo=FALSE}
+# Array quality metrics and https://www.ebi.ac.uk/training/online/courses/functional-genomics-ii-common-technologies-and-data-analysis-methods/microarrays/analysis-of-microarray-data/
+# e.set.qc <- e.set
+# e.set.qc <- ExpressionSet(e.set.qc, phenoData = annotatedDataFrameFrom(pss))
+# 
+# arrayQualityMetrics::arrayQualityMetrics(e.set.qc, outdir="quality_assesment", force = T)
+# 
+# par(mfrow = c(1,2))
+# plotMA(e.set.qc, main="MA Plot") 
+# Boxplots
+# boxplot(e.set.qc)
+# Array intensity distributions
+# PCA by array
+# Density estimates of gene expression above background (assessment of distribution of gene expression)
+# Normalisation of the data using limma
+# Log2 transformation of data
+```
+
+# Identifying outlier samples following log2 transformation and normalisation across the plates
+
+# NB this is further down - for now I am removing the two sample outliers on this analysis and then leaving all genes in place in order to classify patients by the SRS19 and SRS7 signatures
+# Removal of the outlying samples (BASIC 1611 and BASIC 1220)
+
+``` {R pressure, echo = FALSE}
+## removing the identified outliers 
+e.set.srs <- e.set
+e.set.srs <- e.set.srs[, !colnames(e.set.srs) %in% c("BAS1611", "BAS1220")]
+e.set.srs.df <- as.data.frame(e.set.srs)
+```
+
+# Pulling out the probes that correspond to the SRS19 and SRS7 signatures
+
+# Note, not using the qSRS in this analysis since this will be implemented with the longitudinal analysis in the next manuscript.
+
+# 19 gene signature
+
+```{r, echo = FALSE}
+srs_19_signature <- c("ENSG00000144659","ENSG00000103423","ENSG00000135372","ENSG00000079134","ENSG00000135972","ENSG00000087157","ENSG00000165006","ENSG00000111667","ENSG00000182670","ENSG00000097033","ENSG00000165733","ENSG00000103264","ENSG00000152219","ENSG00000100814","ENSG00000127334","ENSG00000131355","ENSG00000137337","ENSG00000156414","ENSG00000115085")
+
+keys_19 <- select(illuminaHumanv4.db, keys = srs_19_signature, columns = c("PROBEID", "SYMBOL"), keytype = "ENSEMBL")
+
+keys_19
+keys_19$PROBEID %in% row.names(e.set.srs.df)
+
+t.e.set.srs.df <- t(e.set.srs.df)
+t.e.set.srs.df <- as.data.frame(t.e.set.srs.df)
+
+"ILMN_1781231" %in% colnames(t.e.set.srs.df) # TRUE ENSG00000144659 SLC25A38
+
+"ILMN_1662334" %in% colnames(t.e.set.srs.df) # TRUE ENSG00000103423 DNAJA3
+
+"ILMN_1705594" %in% colnames(t.e.set.srs.df) # TRUE ENSG00000135372 NAT10
+
+"ILMN_1802157" %in% colnames(t.e.set.srs.df) # TRUE ENSG00000079134 THOC1
+
+"ILMN_1813207" %in% colnames(t.e.set.srs.df) # TRUE ENSG00000135972 MRPS9
+
+"ILMN_2075051" %in% colnames(t.e.set.srs.df) # TRUE ENSG00000087157 PGS1
+
+"ILMN_1807596" %in% colnames(t.e.set.srs.df) # TRUE ENSG00000165006 UBAP1
+
+"ILMN_1671494" %in% colnames(t.e.set.srs.df) # TRUE ENSG00000087157 PGS1
+
+"ILMN_1728605" %in% colnames(t.e.set.srs.df) # TRUE ENSG00000182670 TTC3
+"ILMN_1761476" %in% colnames(t.e.set.srs.df) # FALSE ENSG00000182670 TTC3
+
+"ILMN_1766045" %in% colnames(t.e.set.srs.df) # TRUE ENSG00000097033 SH3GLB1
+
+"ILMN_1652209" %in% colnames(t.e.set.srs.df) # FALSE ENSG00000165733	BMS1
+"ILMN_1723232" %in% colnames(t.e.set.srs.df) # TRUE ENSG00000165733 BMS1
+"ILMN_1772713" %in% colnames(t.e.set.srs.df) # TRUE ENSG00000165733 BMS1
+"ILMN_1777854" %in% colnames(t.e.set.srs.df) # FALSE ENSG00000165733 BMS1
+"ILMN_3201393" %in% colnames(t.e.set.srs.df) # FALSE ENSG00000165733 BMS1
+"ILMN_3209194" %in% colnames(t.e.set.srs.df) # FALSE ENSG00000165733 BMS1
+"ILMN_3221032" %in% colnames(t.e.set.srs.df) # FALSE ENSG00000165733 BMS1
+"ILMN_3268028" %in% colnames(t.e.set.srs.df) # TRUE ENSG00000165733 BMS1
+"ILMN_3277872" %in% colnames(t.e.set.srs.df) # TRUE ENSG00000165733 BMS1
+"ILMN_3297562" %in% colnames(t.e.set.srs.df) # FALSE ENSG00000165733 BMS1
+
+t.e.set.srs.df$ILMN_1723232_1772713_3268028_3277872 <- (t.e.set.srs.df$ILMN_1723232 + t.e.set.srs.df$ILMN_1772713 + t.e.set.srs.df$ILMN_3268028 + t.e.set.srs.df$ILMN_3277872)/4
+
+"ILMN_1771139" %in% row.names(e.set.srs.df) # TRUE ENSG00000103264 FBXO31
+
+"ILMN_1767642" %in% row.names(e.set.srs.df) # TRUE ENSG00000152219	ARL14EP
+
+"ILMN_1714386" %in% row.names(e.set.srs.df) # FALSE ENSG00000100814	CCNB1IP1
+"ILMN_1752394" %in% row.names(e.set.srs.df) # TRUE ENSG00000100814 CCNB1IP1
+"ILMN_2260833" %in% row.names(e.set.srs.df) # FALSE ENSG00000100814 CCNB1IP1
+"ILMN_2347349" %in% row.names(e.set.srs.df) # TRUE ENSG00000100814 CCNB1IP1
+"ILMN_3227150" %in% row.names(e.set.srs.df) # FALSE ENSG00000100814 CCNB1IP1
+
+t.e.set.srs.df$ILMN_1752394_2347349 <- (t.e.set.srs.df$ILMN_1752394 + t.e.set.srs.df$ILMN_2347349)/2
+
+"ILMN_1684184" %in% row.names(e.set.srs.df) # TRUE ENSG00000127334 DYRK2
+"ILMN_1794588" %in% row.names(e.set.srs.df) # TRUE ENSG00000127334 DYRK2
+"ILMN_2374244" %in% row.names(e.set.srs.df) # TRUE ENSG00000127334 DYRK2
+"ILMN_2374249" %in% row.names(e.set.srs.df) # TRUE ENSG00000127334 DYRK2
+
+t.e.set.srs.df$ILMN_1684184_1794588_2374244_2374249 <- (t.e.set.srs.df$ILMN_1684184 + t.e.set.srs.df$ILMN_1794588 + t.e.set.srs.df$ILMN_2374244 + t.e.set.srs.df$ILMN_2374249)/4
+
+"ILMN_1755873" %in% row.names(e.set.srs.df) # TRUE ENSG00000131355 ADGRE3
+"ILMN_2348487" %in% row.names(e.set.srs.df) # TRUE ENSG00000131355 ADGRE3
+
+t.e.set.srs.df$ILMN_1755873_2348487 <- (t.e.set.srs.df$ILMN_1755873 + t.e.set.srs.df$ILMN_2348487)/2
+
+"ILMN_1814122" %in% row.names(e.set.srs.df) # TRUE ENSG00000137337 MDC1
+
+"ILMN_1811110" %in% row.names(e.set.srs.df) # TRUE ENSG00000156414 TDRD9
+"ILMN_2169490" %in% row.names(e.set.srs.df) # TRUE ENSG00000156414 TDRD9
+
+t.e.set.srs.df$ILMN_1811110_2169490 <- (t.e.set.srs.df$ILMN_1811110 + t.e.set.srs.df$ILMN_2169490)/2
+
+"ILMN_1674838" %in% row.names(e.set.srs.df) # TRUE ENSG00000115085 ZAP70
+"ILMN_1719756" %in% row.names(e.set.srs.df) # TRUE ENSG00000115085 ZAP70
+"ILMN_1804104" %in% row.names(e.set.srs.df) # TRUE ENSG00000115085 ZAP70
+
+t.e.set.srs.df$ILMN_1674838_1719756_1804104 <- (t.e.set.srs.df$ILMN_1674838 + t.e.set.srs.df$ILMN_1719756 + t.e.set.srs.df$ILMN_1804104)/3
+
+## Creating average of probes where more than one probe per ENSEMBL gene ID
+
+## Subsetting data
+t.e.set.srs.df.sub_19 <- subset(t.e.set.srs.df, select = c("ILMN_1781231", 
+                                                           "ILMN_1662334", 
+                                                           "ILMN_1705594", 
+                                                           "ILMN_1802157",
+                                                           "ILMN_1813207",
+                                                           "ILMN_2075051",
+                                                           "ILMN_1807596", 
+                                                           "ILMN_1671494", 
+                                                           "ILMN_1728605", 
+                                                           "ILMN_1766045",
+                                                           "ILMN_1723232_1772713_3268028_3277872",
+                                                           "ILMN_1771139",
+                                                           "ILMN_1767642",
+                                                           "ILMN_1752394_2347349",
+                                                           "ILMN_1684184_1794588_2374244_2374249",
+                                                           "ILMN_1755873_2348487",
+                                                           "ILMN_1814122",
+                                                           "ILMN_1811110_2169490",
+                                                           "ILMN_1674838_1719756_1804104"))
+
+
+t.e.set.srs.df.sub_19.ens <- t.e.set.srs.df.sub_19
+colnames(t.e.set.srs.df.sub_19.ens) <- c("ENSG00000144659", "ENSG00000103423", "ENSG00000135372", "ENSG00000079134", "ENSG00000135972", "ENSG00000087157", "ENSG00000165006", "ENSG00000111667", "ENSG00000182670", "ENSG00000097033", "ENSG00000165733", "ENSG00000103264", "ENSG00000152219", "ENSG00000100814", "ENSG00000127334", "ENSG00000131355", "ENSG00000137337", "ENSG00000156414", "ENSG00000115085")
+
+```
+
+ENSG00000144659	SLC25A38 = ILMN_1781231
+ENSG00000103423	DNAJA3 = ILMN_1662334
+ENSG00000135372	NAT10 = ILMN_1705594
+ENSG00000079134	THOC1 = ILMN_1802157
+ENSG00000135972	MRPS9 = ILMN_1813207
+ENSG00000087157	PGS1 = ILMN_2075051
+ENSG00000165006	UBAP1 = ILMN_1807596
+ENSG00000111667	USP5 = ILMN_1671494
+ENSG00000182670	TTC3 = ILMN_1728605 / ILMN_1761476
+ENSG00000097033	SH3GLB1 = ILMN_1766045
+ENSG00000165733	BMS1 = ILMN_1652209 / ILMN_1723232 / ILMN_1772713 / ILMN_1777854 / ILMN_3201393 / ILMN_3209194 / ILMN_3221032 / ILMN_3268028 / ILMN_3277872 / ILMN_3297562
+ENSG00000103264	FBXO31 = ILMN_1771139
+ENSG00000152219	ARL14EP = ILMN_1767642
+ENSG00000100814	CCNB1IP1 = ILMN_1714386 / ILMN_1752394 / ILMN_2260833 / ILMN_2347349 / ILMN_3227150
+ENSG00000127334	DYRK2 = ILMN_1684184 / ILMN_1794588 / ILMN_2374244 / ILMN_2374249
+ENSG00000131355	ADGRE3 = ILMN_1755873 / ILMN_2348487
+ENSG00000137337	MDC1 = ILMN_1814122
+ENSG00000156414	TDRD9 = ILMN_1811110 / ILMN_2169490
+ENSG00000115085	ZAP70 = ILMN_1674838 / ILMN_1719756 / ILMN_1804104
+
+# 7 gene signature
+
+```{r, echo = FALSE}
+t.e.set.srs.df.sub_7.ens <- subset(t.e.set.srs.df.sub_19.ens, select = c("ENSG00000152219", "ENSG00000100814", "ENSG00000127334", "ENSG00000131355", "ENSG00000137337", "ENSG00000156414", "ENSG00000115085"))
+```
+
+# Application of SRS7 and SRS19 signatures to the cohort on whom we have transcriptomic data
+
+```{r, echo = FALSE}
+predictions <- stratifyPatients(t.e.set.srs.df.sub_19.ens, gene_set = "davenport", k = 3)
+```
+# Plotting patients on the basis of the 7 gene set 
+
+```{r, echo = FALSE}
+plotAlignedSamples(predictions)
+```
+
+# Checking sensitivity of the results for 7 gene signature
+
+```{r, echo = FALSE}
+sensitivity_results <- runSensitivityAnalysis(t.e.set.srs.df.sub_19.ens)
+```
+# Checking outliers for the SRS 7 gene signature # No pattern for these
+
+```{r, echo = FALSE}
+table(predictions@mNN_outlier)
+```
+
+```{r, echo = FALSE}
+srs_7_class <- predictions@SRS
+srs_7_class <- as.data.frame(srs_7_class)
+
+srs_7_q <- predictions@SRSq
+srs_7_q <- as.data.frame(srs_7_q)
+```
+
+# SRS 19 results
+
+```{r, echo = FALSE}
+predictions_19 <- stratifyPatients(t.e.set.srs.df.sub_19.ens, gene_set = "extended", k = 3)
+```
+
+```{r}
+plotAlignedSamples(predictions_19)
+```
+
+# Checking sensitivity of the results for 19 gene signature
+
+```{r, echo = FALSE}
+sensitivity_results_19 <- runSensitivityAnalysis(t.e.set.srs.df.sub_19.ens, gene_set = "extended")
+```
+# Checking outliers for SRS19 # Note that there is no particular pattern for these
+```{r, echo = FALSE}
+table(predictions_19@mNN_outlier)
+```
+# Classification by patient SRS19
+
+```{r, echo = FALSE}
+srs_19_class <- predictions_19@SRS
+srs_19_class <- as.data.frame(srs_19_class)
+
+srs_19_q <- predictions_19@SRSq
+srs_19_q <- as.data.frame(srs_19_q)
+```
+
+# Note that there are no SRS1 patients within any of the patient cohort
+
+# Comparison of SRS7 and SRS19 gene signatures
+
+```{r, echo = F}
+srs <- cbind(srs_7_class, srs_7_q, srs_19_class, srs_19_q)
+
+srs$srs_7_class
+srs$srs_19_class
+
+t_srs_comp <- table(srs$srs_7_class, srs$srs_19_class)
+t_srs_comp
+```
+```{r}
+g.srsq_comp <- ggplot(srs, aes(x=srs_7_q, y=srs_19_q)) + geom_point() +
+  geom_smooth(method = "lm", se = TRUE)
+g.srsq_comp
+```
+```{r}
+srs_lm <- lm(srs_19_q ~ srs_7_q, data = srs)
+srs_lm
+summary(srs_lm)
+```
+# Re-running the 19 gene signature on only sepsis patients for completeness: defined as infection and PSS >=2
+
+```{r, echo = FALSE}
+
+```
+
+
+#### Clustering to develop the BASIC endotypes ####
+
+## Note that the outlying samples were removed earlier so that they did not enter the SRS analysis (but the principal component analyses left here for completeness)
+
+```{R, echo = FALSE}
+## trying to identify any outlier samples on the basis of 95% confidence ellipse 
+
+gene.sd <- apply(e.set, 1, sd)
+gene.ranks <- rank(gene.sd)
+top.50.percent <- sort(gene.ranks, decreasing = TRUE)[1:(length(gene.ranks)*0.5)]
+subset.e.set <- e.set[names(top.50.percent),]
+transposed.e.set <- t(subset.e.set)
+pca.result <- prcomp(transposed.e.set, scale. = TRUE)
+contribution <- summary(pca.result)$importance[2,] * 100
+print(contribution)
+
+p <- autoplot(pca.result, data = data.frame(sample = rownames(transposed.e.set)), 
+              colour = 'red',
+              fill = 'blue',
+              label = TRUE,
+              loadings = FALSE,
+              ellipse = TRUE,
+              ellipse.type = 'norm',
+              ellipse.level = 0.95,
+              x = 1, y = 2)
+p
+
+```
+
+```{r, pressure, echo=FALSE}
+
+p2 <- autoplot(pca.result, data = data.frame(sample = rownames(transposed.e.set)),
+               colour = 'red', fill = 'blue', 
+               label = TRUE,
+               loadings = FALSE,
+               ellipse = TRUE, 
+               ellipse.type = 'norm',
+               ellipse.level = 0.95, 
+               x = 2, y = 3)
+
+p2
+
+```
+
+# Removing two outliers
+
+```{r, echo = FALSE}
+## removing the identified outliers 
+e.set <- e.set[, !colnames(e.set) %in% c("BAS1611", "BAS1220")]
+e.set.df <- as.data.frame(e.set)
+```
+
+# Repeat PCA plot: PCs 1 and 2 now have much more reasonable distribution
+
+``` {R pressure, echo = FALSE}
+gene.sd <- apply(e.set, 1, sd)
+gene.ranks <- rank(gene.sd)
+top.50.percent <- sort(gene.ranks, decreasing = TRUE)[1:(length(gene.ranks)*0.5)]
+subset.e.set <- e.set[names(top.50.percent),]
+transposed.e.set <- t(subset.e.set)
+pca.result <- prcomp(transposed.e.set, scale. = TRUE)
+contribution <- summary(pca.result)$importance[2,] * 100
+print(contribution)
+
+p <- autoplot(pca.result, data = data.frame(sample = rownames(transposed.e.set)), 
+              colour = 'red',
+              fill = 'blue',
+              label = TRUE,
+              loadings = FALSE,
+              ellipse = TRUE,
+              ellipse.type = 'norm',
+              ellipse.level = 0.95,
+              x = 1, y = 2)
+p
+```
+# Methods for clustering
+
+# Using top 15% of probes since this gives ~5000 probes (as per Scicluna et al. 2017) and is not so different from the 10% used by Davenport et al. 2016.
+
+```{r, echo = FALSE}
+# Getting the top 15% probes so i can do the clustering analysis 
+gene.sd <- apply(e.set, 1, sd)
+top.var.genes <- names(sort(gene.sd, decreasing = TRUE))[1:(length(gene.sd) * 0.15)]
+
+## this contains the probes to use for the cluster algorithms 
+e.set.top <- e.set[top.var.genes, ]
+transposed.e.set.top <- t(e.set.top)
+```
+
+What is the optimum number of clusters? Three approaches:
+
+1. Sum of squares: no obvious optimum.
+
+```{r, echo = F}
+g.clusters.ss <- fviz_nbclust(transposed.e.set.top, FUN = hcut, method = "wss")
+g.clusters.ss
+```
+
+2. Minimum silhouette (of tree) approach: two clusters
+
+```{r echo = F}
+g.clusters.sil <- fviz_nbclust(transposed.e.set.top, FUN = hcut, method = "silhouette")
+
+plot(g.clusters.sil)
+pdf(file = "g.clusters.sil")
+plot(g.clusters.sil)
+dev.off()
+
+```
+
+Gap statistic: unclear
+
+```{r echo = F}
+# gap_stat <- clusGap(transposed.e.set.top, FUN = hcut, nstart = 25, K.max = 10, B = 50) # Takes a long time
+# fviz_gap_stat(gap_stat) 
+```
+# K-means clustering
+
+```{r}
+# Setting seed
+set.seed(123)
+```
+
+
+```{r, echo = FALSE}
+# K-means clustering
+kmeans.result <- kmeans(transposed.e.set.top, centers = 2)
+
+# PCA visualization
+pca.result <- prcomp(transposed.e.set.top, scale. = TRUE)
+pca.scores <- as.data.frame(pca.result$x[, 1:2])
+pca.scores$cluster <- as.factor(kmeans.result$cluster)
+
+# Plot
+fviz_pca_ind(pca.result)
+
+fviz_eig(pca.result)
+```
+
+```{r}
+# Plot
+g.pca.scores <- ggplot(pca.scores, aes(x = PC1, y = PC2, color = cluster)) +
+  geom_point(alpha = 0.6, size = 3) +
+  theme_classic() +
+  labs(x = "Principal Component 1 (24.9%)", y = "Principal Component 2 (14.2%)", 
+       color = "BASIC Endotype", title = "PCA Plot with K-means Clustering")
+
+g.pca.scores
+
+ggsave("/[Directory]/BASIC_array_endotypes/BASIC endotypes manuscript/Figures/g.pca.scores.png", g.pca.scores, width = 20, height = 16, units = "cm", dpi = 300)
+
+```
+# Three dimensional PCA plot
+
+```{r}
+pca.result <- prcomp(transposed.e.set.top, scale. = TRUE)
+pca.scores <- as.data.frame(pca.result$x[, 1:3]) 
+pca.variances <- pca.result$sdev^2  
+total_variance <- sum(pca.variances)  
+
+pca.scores$cluster <- as.factor(kmeans.result$cluster)  
+
+colours <- hue_pal()(2)
+
+cluster_colour <- c("#F8766D","#00BFC4")
+
+g.pca.scores.3d <- plot_ly(pca.scores, x = ~PC1, y = ~PC2, z = ~PC3, color = ~cluster,
+        type = "scatter3d", mode = "markers", marker = list(size = 3), colors = c("#F8766D","#00BFC4"))
+
+g.pca.scores.3d
+
+
+```
+
+# Plotting of cluster by hierarchical clustering
+
+The clusters are coloured by the k-means clustering which is applied to the agglomerative hierarchical clustering in the dendrogram.
+
+```{r}
+pss <- pss[pss$Study.ID %in% colnames(e.set.top),]
+pss$cluster_kmeans <- kmeans.result$cluster
+
+kmeans.result <- kmeans(transposed.e.set.top, centers = 2)
+
+res.hc <- hclust(dist(transposed.e.set.top))
+fviz_dend(res.hc, k = 2,
+   label_cols =  kmeans.result$cluster, rect = T, show_labels = F, cex = 0.6) + guides(scale = "none")
+
+```
+
+# Cross validation
+
+```{r}
+transposed.e.set.top.clust <- transposed.e.set.top
+cluster <- as.matrix(kmeans.result$cluster)
+transposed.e.set.top.clust <- cbind(transposed.e.set.top.clust, cluster)
+transposed.e.set.top.clust[1:10,4560:4565]
+colnames(transposed.e.set.top.clust)[4565] <- "cluster"
+transposed.e.set.top.clust[1:10,4560:4565]
+
+transposed.e.set.top.clust <- as.data.frame(transposed.e.set.top.clust)
+transposed.e.set.top.clust$cluster <- as.factor(transposed.e.set.top.clust$cluster)
+
+# saveRDS(transposed.e.set.top.clust, "transposed.e.set.top.clust.RDS")
+```
+
+# Nested CV implementation of GLMnet
+
+```{r, echo = FALSE}
+transposed.e.set.top.noclust <- transposed.e.set.top.clust[,-4565]
+transposed.e.set.top.noclust <- sapply(transposed.e.set.top.noclust, as.numeric)
+transposed.e.set.top.noclust <- as.matrix(transposed.e.set.top.noclust)
+
+# transposed.e.set.top.clust <- as.matrix(transposed.e.set.top.clust)
+# transposed.e.set.top.clust <- as.data.frame(transposed.e.set.top.clust)
+
+transposed.e.set.top.clust <- as.data.frame(transposed.e.set.top.clust)
+cluster <- as.factor(transposed.e.set.top.clust$cluster)
+
+nestedcv_e.set.top <- nestcv.glmnet(cluster, transposed.e.set.top.noclust, family = "binomial")
+
+# This function enables nested cross-validation (CV) with glmnet including tuning of elastic net alpha parameter. The function also allows the option of embedded filtering of predictors for feature selection nested within the outer loop of CV. Predictions on the outer test folds are brought back together and error estimation/ accuracy determined. The default is 10x10 nested CV.
+```
+
+```{r, echo = FALSE}
+nestedcv_e.set.top
+```
+
+```{r, echo = FALSE}
+summary(nestedcv_e.set.top)
+```
+
+# Plotting alpha from cross-validation 
+
+```{r, echo = FALSE}
+plot_alphas(nestedcv_e.set.top)
+```
+
+```{r, echo = FALSE}
+plot_lambdas(nestedcv_e.set.top)
+```
+
+```{r, echo = F}
+nestedcv_e.set.top$final_coef
+```
+
+
+```{r}
+nestedcv_e.set.top$summary
+nestedcv_e.set.top$final_param
+
+plot(nestedcv_e.set.top$roc)
+
+innercv_roc(nestedcv_e.set.top)
+
+
+```
+
+
+
+# Cross validation with tidymodels approach
+
+```{r, echo = FALSE}
+# Creating classification random forest: https://www.tidymodels.org/start/resampling/
+
+# transposed.e.set.top.clust$cluster <- as.factor(transposed.e.set.top.clust$cluster)
+
+# transposed.e.set.top.noclust <- as.data.frame(transposed.e.set.top.noclust)
+# 
+# rf_mod <- 
+# rand_forest(trees = 1000) %>% 
+# set_engine("ranger") %>% 
+# set_mode("classification")
+#   
+# set.seed(234)
+# rf_fit <- 
+# rf_mod %>% 
+# fit(cluster ~ ., data = transposed.e.set.top.noclust)
+# rf_fit
+# 
+# set.seed(123)
+# folds <- vfold_cv(transposed.e.set.top.clust, v = 10)
+# folds
+# 
+# rf_wf <- 
+# workflow() %>%
+# add_model(rf_mod) %>%
+# add_formula(cluster ~ .)
+# 
+# set.seed(456)
+# rf_fit_rs <- fit_resamples(rf_wf, folds)
+#  
+# rf_fit_rs
+
+# Note that this gives a stack overflow error and tidymodels is not supported on the Imperial R server
+```
+
+# Traditional test vs validation dataset approach to cross validation (2/3 training, 1/3 validation)
+
+# Accuracy
+```{r, echo = FALSE}
+set.seed(123)
+training.samples <- transposed.e.set.top.clust$cluster %>% createDataPartition(p = 0.67, list = FALSE)
+train.data <- transposed.e.set.top.clust[training.samples, ]
+test.data <- transposed.e.set.top.clust[-training.samples, ]
+
+fit <- lda(cluster ~., data = train.data)
+
+predictions <- predict(fit, test.data)
+prediction.probabilities <- predictions$posterior[,2]
+predicted.classes <- predictions$class 
+observed.classes <- test.data$cluster
+accuracy <- mean(observed.classes == predicted.classes)
+accuracy
+```
+
+# Error
+```{r, echo = FALSE}
+error <- mean(observed.classes != predicted.classes)
+error
+```
+
+# Confusion matrix
+
+```{r, echo = FALSE}
+table(observed.classes, predicted.classes)
+```
+
+# Analysis of the endotypes
+
+Clinical data tables and figures for all patients
+
+```{r, echo = F}
+dim(pss)
+t <- table(pss$cluster_kmeans)
+t
+prop.table(t)
+
+# Sex
+pss$X..Gender[pss$X..Gender ==""] <- "Female"
+
+pss$X..Gender
+t <- table(pss$X..Gender)
+t
+prop.table(t)
+
+t <- table(pss$X..Gender, pss$cluster_kmeans)
+t
+prop.table(t,2)
+chisq.test(t)
+
+# Age
+t <- table(pss$agegp, exclude = F)
+t
+prop.table(t)
+
+t <- table(pss$agegp, pss$cluster_kmeans)
+t
+prop.table(t,2)
+chisq.test(pss$agegp, pss$cluster_kmeans)
+
+pss$agegp_1 <- 0
+pss$agegp_1[pss$agegp==1] <- 1
+chisq.test(pss$agegp_1, pss$cluster_kmeans)
+
+pss$agegp_2 <- 0
+pss$agegp_2[pss$agegp==2] <- 1
+chisq.test(pss$agegp_2, pss$cluster_kmeans)
+
+pss$agegp_3 <- 0
+pss$agegp_3[pss$agegp==3] <- 1
+chisq.test(pss$agegp_3, pss$cluster_kmeans)
+
+pss$agegp_4 <- 0
+pss$agegp_4[pss$agegp==4] <- 1
+chisq.test(pss$agegp_4, pss$cluster_kmeans)
+
+pss$agegp_5 <- 0
+pss$agegp_5[pss$agegp==5] <- 1
+chisq.test(pss$agegp_5, pss$cluster_kmeans)
+
+pss$agegp_6 <- 0
+pss$agegp_6[pss$agegp==6] <- 1
+chisq.test(pss$agegp_6, pss$cluster_kmeans)
+
+# Reason for admission
+pss$Main.reason.for.PICU.admission....as.established.at.discharge.death.[pss$Main.reason.for.PICU.admission....as.established.at.discharge.death. ==""] <- "Other"
+t <- table(pss$Main.reason.for.PICU.admission....as.established.at.discharge.death., exclude = F)
+t
+prop.table(t)
+
+t <- table(pss$Main.reason.for.PICU.admission....as.established.at.discharge.death., pss$cluster_kmeans)
+t
+prop.table(t,2)
+
+pss$cardiac <- 0
+pss$cardiac[pss$Main.reason.for.PICU.admission....as.established.at.discharge.death.=="Cardiac"] <- 1
+chisq.test(pss$cardiac, pss$cluster_kmeans)
+
+pss$endocrine <- 0
+pss$endocrine[pss$Main.reason.for.PICU.admission....as.established.at.discharge.death.=="Endocrine/Metabolic"] <- 1
+chisq.test(pss$endocrine, pss$cluster_kmeans)
+
+pss$infection <- 0
+pss$infection[pss$Main.reason.for.PICU.admission....as.established.at.discharge.death.=="Infection/Sepsis"] <- 1
+chisq.test(pss$infection, pss$cluster_kmeans)
+
+pss$neurol <- 0
+pss$neurol[pss$Main.reason.for.PICU.admission....as.established.at.discharge.death.=="Neurological"] <- 1
+chisq.test(pss$neurol, pss$cluster_kmeans)
+
+pss$resp <- 0
+pss$resp[pss$Main.reason.for.PICU.admission....as.established.at.discharge.death.=="Respiratory/Airway"] <- 1
+chisq.test(pss$resp, pss$cluster_kmeans)
+
+pss$trauma <- 0
+pss$trauma[pss$Main.reason.for.PICU.admission....as.established.at.discharge.death.=="Trauma/Head Injury"] <- 1
+chisq.test(pss$trauma, pss$cluster_kmeans)
+
+pss$other <- 0
+pss$other[pss$Main.reason.for.PICU.admission....as.established.at.discharge.death.=="Other"] <- 1
+chisq.test(pss$other, pss$cluster_kmeans)
+
+# Co-morbidity
+pss$comorbidity <- "None"
+pss$comorbidity[pss$Co.morbidities..choice.Cardiac. ==1] <- "Cardiac"
+pss$comorbidity[pss$Co.morbidities..choice.Respiratory. ==1] <- "Respiratory"
+pss$comorbidity[pss$Co.morbidities..choice.Neurological. ==1] <- "Neurological"
+pss$comorbidity[pss$Co.morbidities..choice.Genetic.Syndrome. ==1] <- "Genetic syndrome"
+pss$comorbidity[pss$Co.morbidities..choice.Metabolic.Endocrine. ==1] <- "Metabolic/endocrine"
+pss$comorbidity[pss$Co.morbidities..choice.Haem.Onco. ==1] <- "Haematology/Oncology"
+pss$comorbidity[pss$Co.morbidities..choice.Multi.system.disorder. ==1] <- "Multi-system disorder"
+pss$comorbidity[pss$Co.morbidities..choice.Other. ==1] <- "Other"
+
+t <- table(pss$comorbidity)
+t
+prop.table(t)
+
+pss$comorbidity_any <- 0
+pss$comorbidity_any[pss$comorbidity !="None"] <- 1
+
+t <- table(pss$comorbidity_any)
+t
+prop.table(t)
+
+t <- table(pss$comorbidity_any, pss$cluster_kmeans)
+t
+prop.table(t,2)
+
+chisq.test(pss$comorbidity_any, pss$cluster_kmeans)
+
+# Prior illness
+pss$POPC.status..prior.to.PICU.admission.[pss$POPC.status..prior.to.PICU.admission. ==""] <- "normal"
+pss$POPC.status..prior.to.PICU.admission.[pss$POPC.status..prior.to.PICU.admission. =="Unknown"] <- "normal"
+
+t <- table(pss$POPC.status..prior.to.PICU.admission.)
+t
+prop.table(t)
+
+t <- table(pss$POPC.status..prior.to.PICU.admission., pss$cluster_kmeans)
+t
+prop.table(t,2)
+
+chisq.test(pss$POPC.status..prior.to.PICU.admission., pss$cluster_kmeans)
+
+pss$popc_normal <- 0
+pss$popc_normal[pss$POPC.status..prior.to.PICU.admission.=="normal"] <- 1
+chisq.test(pss$popc_normal, pss$cluster_kmeans)
+
+pss$popc_mild <- 0
+pss$popc_mild[pss$POPC.status..prior.to.PICU.admission.=="mild disability"] <- 1
+chisq.test(pss$popc_mild, pss$cluster_kmeans)
+
+pss$popc_mod <- 0
+pss$popc_mod[pss$POPC.status..prior.to.PICU.admission.=="moderate disability"] <- 1
+chisq.test(pss$popc_mod, pss$cluster_kmeans)
+
+pss$popc_sev <- 0
+pss$popc_sev[pss$POPC.status..prior.to.PICU.admission.=="severe disability"] <- 1
+chisq.test(pss$popc_sev, pss$cluster_kmeans)
+
+# Infection status (all): using Final.classification as a tight variable (as per Herberg et al. 2016) and collapsing so that definite and probable are together
+table(pss$Final.classification, exclude = F)
+
+pss$infection_type <- NA
+pss$infection_type[pss$Final.classification =="Definite bacterial"] <- "Bacterial"
+pss$infection_type[pss$Final.classification =="Probable bacterial"] <- "Bacterial"
+pss$infection_type[pss$Final.classification =="Definite viral"] <- "Viral"
+pss$infection_type[pss$Final.classification =="Probable viral"] <- "Viral"
+pss$infection_type[pss$Final.classification =="Inconclusive for bacterial or viral"] <- "Infection type unknown"
+pss$infection_type[pss$Final.classification =="Non-infectious condition"] <- "Non-infectious"
+pss$infection_type[pss$Final.classification ==""] <- "Non-infectious"
+
+pss$infection_type <- as.factor(pss$infection_type)
+pss$infection_type <- factor(pss$infection_type, levels = c("Non-infectious", "Infection type unknown", "Viral", "Bacterial"))
+
+t <- table(pss$infection_type, exclude = F)
+t
+prop.table(t)
+
+t <- table(pss$infection_type, pss$cluster_kmeans)
+t
+prop.table(t,2)
+
+pss$infection_none <- 0
+pss$infection_none[pss$infection_type =="Non-infectious"] <- 1
+chisq.test(pss$infection_none, pss$cluster_kmeans)
+
+pss$infection_unknown <- 0
+pss$infection_unknown[pss$infection_type =="Infection type unknown"] <- 1
+chisq.test(pss$infection_unknown, pss$cluster_kmeans)
+
+pss$infection_viral <- 0
+pss$infection_viral[pss$infection_type =="Viral"] <- 1
+chisq.test(pss$infection_viral, pss$cluster_kmeans)
+
+pss$infection_bacterial <- 0
+pss$infection_bacterial[pss$infection_type =="Bacterial"] <- 1
+chisq.test(pss$infection_bacterial, pss$cluster_kmeans)
+
+# PSS in in confirmed infection
+table(pss$RESPSCORE)
+summary(pss$RESPSCORE)
+table(pss$RESPSCORE, pss$cluster_kmeans)
+tapply(pss$RESPSCORE, pss$cluster_kmeans, summary)
+wilcox.test(pss$RESPSCORE, pss$cluster_kmeans)
+
+table(pss$CVSCORE)
+summary(pss$CVSCORE)
+table(pss$CVSCORE, pss$cluster_kmeans)
+tapply(pss$CVSCORE, pss$cluster_kmeans, summary)
+wilcox.test(pss$CVSCORE, pss$cluster_kmeans)
+
+table(pss$PLTSCORE)
+summary(pss$PLTSCORE)
+table(pss$PLTSCORE, pss$cluster_kmeans)
+tapply(pss$PLTSCORE, pss$cluster_kmeans, summary)
+wilcox.test(pss$PLTSCORE, pss$cluster_kmeans)
+
+table(pss$NEUROSCORE)
+summary(pss$NEUROSCORE)
+table(pss$NEUROSCORE, pss$cluster_kmeans)
+tapply(pss$NEUROSCORE, pss$cluster_kmeans, summary)
+wilcox.test(pss$NEUROSCORE, pss$cluster_kmeans)
+
+table(pss$PSS)
+summary(pss$PSS)
+tapply(pss$PSS, pss$cluster_kmeans, summary)
+wilcox.test(pss$PSS, pss$cluster_kmeans)
+
+# Blood results
+summary(pss$crp_picu_adm)
+tapply(pss$crp_picu_adm, pss$cluster_kmeans, summary)
+wilcox.test(pss$crp_picu_adm, pss$cluster_kmeans)
+
+summary(pss$crp_max)
+tapply(pss$crp_max, pss$cluster_kmeans, summary)
+wilcox.test(pss$crp_max, pss$cluster_kmeans)
+
+summary(pss$neut_picu_adm)
+tapply(pss$neut_picu_adm, pss$cluster_kmeans, summary)
+wilcox.test(pss$crp_max, pss$cluster_kmeans)
+
+# Invasive ventilation and inotropes
+
+# t <- table(pss$Invasive.ventilation.x)
+# t
+# prop.table(t)
+# 
+# t <- table(pss$Invasive.ventilation.x, pss$cluster_kmeans)
+# t
+# prop.table(t,2)
+# chisq.test(t)
+
+pss$vasoactives_any <- 0
+pss$vasoactives_any[pss$Vasoactive.infusions..including.Prostaglandin...choice.During.CATS.retrieval..x ==1] <- 1
+pss$vasoactives_any[pss$Vasoactive.infusions..including.Prostaglandin...choice.At.CATS.referral..x ==1] <- 1
+pss$vasoactives_any[pss$Number.of.hours.on.vasoactive.agents.during.this.admission >0] <- 1
+
+t <- table(pss$vasoactives_any)
+t
+prop.table(t)
+
+t <- table(pss$vasoactives_any, pss$cluster_kmeans)
+t
+prop.table(t, 2)
+chisq.test(t)
+
+# Outcomes
+table(pss$Invasive.ventilation.x, exclude = F)
+table(pss$Invasive.ventilation.x, pss$Number.of.days.invasively.ventilated.during.this.admission, exclude = F)
+table(pss$Invasive.ventilation.x, pss$Number.of.hours.invasively.ventilated.during.this.admission, exclude = F)
+table(pss$Number.of.days.invasively.ventilated.during.this.admission, round(pss$Number.of.hours.invasively.ventilated.during.this.admission/24, 0))
+
+# Seems to be a problem with missing data on the number of days invasively ventilated. However, where the days of ventilation are recorded, they correspond well with the hours of ventilation.
+
+table(pss$Number.of.days.invasively.ventilated.during.this.admission, pss$Ventilator.free.days.at.day.30, exclude = F)
+
+# When recorded, the days of ventilation correspond well with ventilator free days.
+
+table(round(pss$Number.of.hours.invasively.ventilated.during.this.admission[is.na(pss$Number.of.days.invasively.ventilated.during.this.admission)]/24, 0), exclude = F)
+
+table(round(pss$Number.of.hours.invasively.ventilated.during.this.admission[is.na(pss$Number.of.days.invasively.ventilated.during.this.admission)]/24, 0), pss$Ventilator.free.days.at.day.30[is.na(pss$Number.of.days.invasively.ventilated.during.this.admission)], exclude = F)
+
+# But the hours of ventilation (when divided by 24 and rounded) correspond with the ventilator-free days. So therefore using VFD as the outcome of choice (as planned and checked with Ram) and adding to the days of ventilation the are missing.
+
+pss$vent_days <- pss$Number.of.days.invasively.ventilated.during.this.admission
+table(pss$vent_days, exclude = F)
+pss$vent_days <- ifelse(is.na(pss$vent_days), round(pss$Number.of.hours.invasively.ventilated.during.this.admission/24, 0), pss$vent_days)
+table(pss$vent_days, exclude = F)
+
+
+# pss$vent_days[pss$Number.of.hours.invasively.ventilated.during.this.admission ==0 & pss$Invasive.ventilation.x ==0] <- 0
+# pss$vent_days[pss$Number.of.hours.invasively.ventilated.during.this.admission >=1 & pss$Number.of.hours.invasively.ventilated.during.this.admission <24] <- 1
+# pss$vent_days[pss$Number.of.hours.invasively.ventilated.during.this.admission >=24 & pss$Number.of.hours.invasively.ventilated.during.this.admission <48] <- 2
+# pss$vent_days[pss$Number.of.hours.invasively.ventilated.during.this.admission >=48 & pss$Number.of.hours.invasively.ventilated.during.this.admission <72] <- 3
+# pss$vent_days[pss$Number.of.hours.invasively.ventilated.during.this.admission >=72 & pss$Number.of.hours.invasively.ventilated.during.this.admission <96] <- 4
+# pss$vent_days[pss$Number.of.hours.invasively.ventilated.during.this.admission >=96 & pss$Number.of.hours.invasively.ventilated.during.this.admission <120] <- 5
+# pss$vent_days[pss$Number.of.hours.invasively.ventilated.during.this.admission >=120 & pss$Number.of.hours.invasively.ventilated.during.this.admission <144] <- 6
+# pss$vent_days[pss$Number.of.hours.invasively.ventilated.during.this.admission >=144 & pss$Number.of.hours.invasively.ventilated.during.this.admission <168] <- 7
+# pss$vent_days[pss$Number.of.hours.invasively.ventilated.during.this.admission >=168 & pss$Number.of.hours.invasively.ventilated.during.this.admission <192] <- 8
+#  
+# table(pss$Number.of.hours.invasively.ventilated.during.this.admission[is.na(pss$vent_days)])
+# table(pss$Invasive.ventilation.x[is.na(pss$vent_days)])
+# table(pss$Number.of.days.invasively.ventilated.during.this.admission[is.na(pss$vent_days)])
+# 
+# pss$vent_days[pss$Number.of.hours.invasively.ventilated.during.this.admission ==193] <- 9
+# pss$vent_days[pss$Number.of.hours.invasively.ventilated.during.this.admission ==217] <- 11
+# pss$vent_days[pss$Number.of.hours.invasively.ventilated.during.this.admission ==226] <- 11
+# pss$vent_days[pss$Number.of.hours.invasively.ventilated.during.this.admission ==242] <- 12
+# pss$vent_days[pss$Number.of.hours.invasively.ventilated.during.this.admission ==246] <- 12
+# pss$vent_days[pss$Number.of.hours.invasively.ventilated.during.this.admission ==257] <- 12
+# pss$vent_days[pss$Number.of.hours.invasively.ventilated.during.this.admission ==258] <- 12
+# pss$vent_days[pss$Number.of.hours.invasively.ventilated.during.this.admission ==275] <- 13
+# pss$vent_days[pss$Number.of.hours.invasively.ventilated.during.this.admission ==446] <- 19
+
+table(pss$Invasive.ventilation.x)
+table(pss$Number.of.days.invasively.ventilated.during.this.admission, pss$Invasive.ventilation.x, exclude = F)
+table(pss$Number.of.hours.invasively.ventilated.during.this.admission, pss$Invasive.ventilation.x, exclude = F)
+
+pss$ventilation <- 0
+pss$ventilation[pss$vent_days >0] <- 1
+pss$ventilation[pss$Invasive.ventilation.x ==1] <- 1
+
+table(pss$ventilation)
+table(pss$vent_days, exclude = F)
+pss$vent_days_30ormore <- 0
+pss$vent_days_30ormore[pss$vent_days >=30] <- 1
+table(pss$vent_days, pss$vent_days_30ormore, exclude = F)
+
+table(pss$Ventilator.free.days.at.day.30, exclude = FALSE)
+pss$Ventilator.free.days.at.day.30_new <- ifelse(is.na(pss$Ventilator.free.days.at.day.30), 30-pss$vent_days, pss$Ventilator.free.days.at.day.30)
+table(pss$Ventilator.free.days.at.day.30_new, exclude = FALSE)
+pss$Ventilator.free.days.at.day.30_new[pss$Ventilator.free.days.at.day.30_new<0] <- 0
+table(pss$Ventilator.free.days.at.day.30_new, exclude = FALSE)
+
+pss$vent_days_30ormore <- 0
+pss$vent_days_30ormore[pss$Ventilator.free.days.at.day.30_new ==0] <- 1
+
+# table(pss$Ventilator.free.days.at.day.30_new, exclude = FALSE)
+# pss$Ventilator.free.days.at.day.30_new[pss$vent_days >=30] <- 0
+
+# hist(pss$Ventilator.free.days.at.day.30_new)
+# 
+# table(pss$Invasive.ventilation.via.endotracheal.tube..choice.During.CATS.retrieval..x, exclude = F)
+# table(pss$Invasive.ventilation.via.endotracheal.tube..choice.During.CATS.retrieval..x, pss$vent_days, exclude = F)
+
+## Cleaned ventilation variables
+t <- table(pss$ventilation)
+t
+prop.table(t)
+
+t <- table(pss$ventilation, pss$cluster_kmeans)
+t
+prop.table(t,2)
+chisq.test(t)
+
+summary(pss$vent_days)
+tapply(pss$vent_days, pss$cluster_kmeans, summary)
+wilcox.test(pss$vent_days, pss$cluster_kmeans)
+
+summary(pss$Ventilator.free.days.at.day.30_new)
+tapply(pss$Ventilator.free.days.at.day.30_new, pss$cluster_kmeans, summary)
+wilcox.test(pss$Ventilator.free.days.at.day.30_new, pss$cluster_kmeans)
+
+t <- table(pss$vent_days_30ormore)
+t
+prop.table(t)
+
+t <- table(pss$vent_days_30ormore, pss$cluster_kmeans)
+t
+prop.table(t,2)
+chisq.test(t)
+
+t <- table(pss$outcome)
+t
+prop.table(t)
+
+t <- table(pss$outcome, pss$cluster_kmeans)
+t
+prop.table(t,2)
+chisq.test(t)
+
+pss$vent_days_30_mortality <- 0
+pss$vent_days_30_mortality[pss$outcome =="Died"] <- 1
+pss$vent_days_30_mortality[pss$vent_days_30ormore ==1] <- 1
+
+t <- table(pss$vent_days_30_mortality)
+t
+prop.table(t)
+
+t <- table(pss$vent_days_30_mortality, pss$cluster_kmeans)
+t
+prop.table(t,2)
+chisq.test(t)
+
+```
+# Table 1 but for sepsis patients only (infection defined as confirmed or suspected on admission and PSS ≥2)
+
+```{r}
+# Infection patients only
+pss_inf <- pss[pss$Confirmed.or.suspected.infection =="Yes",]
+table(pss$PSS, pss$Confirmed.or.suspected.infection, exclude = F)
+
+# Sepsis patients only (infection and PSS ≥2)
+pss_sepsis <- pss_inf[pss_inf$PSS >=2,]
+dim(pss_sepsis)
+table(pss_sepsis$PSS, pss_sepsis$Confirmed.or.suspected.infection, exclude = F)
+
+t <- table(pss_sepsis$cluster_kmeans)
+t
+prop.table(t)
+
+# Sex
+pss_sepsis$X..Gender
+t <- table(pss_sepsis$X..Gender)
+t
+prop.table(t)
+
+t <- table(pss_sepsis$X..Gender, pss_sepsis$cluster_kmeans)
+t
+prop.table(t,2)
+chisq.test(t)
+
+# Age
+t <- table(pss_sepsis$agegp, exclude = F)
+t
+prop.table(t)
+
+t <- table(pss_sepsis$agegp, pss_sepsis$cluster_kmeans)
+t
+prop.table(t,2)
+chisq.test(pss_sepsis$agegp, pss_sepsis$cluster_kmeans)
+
+pss_sepsis$agegp_1 <- 0
+pss_sepsis$agegp_1[pss_sepsis$agegp==1] <- 1
+chisq.test(pss_sepsis$agegp_1, pss_sepsis$cluster_kmeans)
+
+pss_sepsis$agegp_2 <- 0
+pss_sepsis$agegp_2[pss_sepsis$agegp==2] <- 1
+chisq.test(pss_sepsis$agegp_2, pss_sepsis$cluster_kmeans)
+
+pss_sepsis$agegp_3 <- 0
+pss_sepsis$agegp_3[pss_sepsis$agegp==3] <- 1
+chisq.test(pss_sepsis$agegp_3, pss_sepsis$cluster_kmeans)
+
+pss_sepsis$agegp_4 <- 0
+pss_sepsis$agegp_4[pss_sepsis$agegp==4] <- 1
+chisq.test(pss_sepsis$agegp_4, pss_sepsis$cluster_kmeans)
+
+pss_sepsis$agegp_5 <- 0
+pss_sepsis$agegp_5[pss_sepsis$agegp==5] <- 1
+chisq.test(pss_sepsis$agegp_5, pss_sepsis$cluster_kmeans)
+
+pss_sepsis$agegp_6 <- 0
+pss_sepsis$agegp_6[pss_sepsis$agegp==6] <- 1
+chisq.test(pss_sepsis$agegp_6, pss_sepsis$cluster_kmeans)
+
+# Reason for admission
+t <- table(pss_sepsis$Main.reason.for.PICU.admission....as.established.at.discharge.death.)
+t
+prop.table(t)
+
+t <- table(pss_sepsis$Main.reason.for.PICU.admission....as.established.at.discharge.death., pss_sepsis$cluster_kmeans)
+t
+prop.table(t,2)
+
+chisq.test(pss_sepsis$cardiac, pss_sepsis$cluster_kmeans)
+
+chisq.test(pss_sepsis$endocrine, pss_sepsis$cluster_kmeans)
+
+chisq.test(pss_sepsis$infection, pss_sepsis$cluster_kmeans)
+
+chisq.test(pss_sepsis$neurol, pss_sepsis$cluster_kmeans)
+
+chisq.test(pss_sepsis$resp, pss_sepsis$cluster_kmeans)
+
+chisq.test(pss_sepsis$trauma, pss_sepsis$cluster_kmeans)
+
+chisq.test(pss_sepsis$other, pss_sepsis$cluster_kmeans)
+
+# Co-morbidity
+t <- table(pss_sepsis$comorbidity_any)
+t
+prop.table(t)
+
+t <- table(pss_sepsis$comorbidity_any, pss_sepsis$cluster_kmeans)
+t
+prop.table(t,2)
+
+chisq.test(pss_sepsis$comorbidity_any, pss_sepsis$cluster_kmeans)
+
+# POPC
+
+t <- table(pss_sepsis$POPC.status..prior.to.PICU.admission.)
+t
+prop.table(t)
+
+t <- table(pss_sepsis$POPC.status..prior.to.PICU.admission., pss_sepsis$cluster_kmeans)
+t
+prop.table(t,2)
+
+chisq.test(pss_sepsis$popc_normal, pss_sepsis$cluster_kmeans)
+
+chisq.test(pss_sepsis$popc_mild, pss_sepsis$cluster_kmeans)
+
+chisq.test(pss_sepsis$popc_mod, pss_sepsis$cluster_kmeans)
+
+chisq.test(pss_sepsis$popc_sev, pss_sepsis$cluster_kmeans)
+
+# Infection status (all): using Final.classification as a tight variable (as per Herberg et al. 2016) and collapsing so that definite and probable are together
+table(pss$Final.classification, exclude = F)
+pss_sepsis[pss_sepsis$Final.classification ==""] <- "Non-infectious condition"
+
+t <- table(pss_sepsis$infection_type, exclude = F)
+t
+prop.table(t)
+
+t <- table(pss_sepsis$infection_type, pss_sepsis$cluster_kmeans)
+t
+prop.table(t,2)
+
+chisq.test(pss_sepsis$infection_none, pss_sepsis$cluster_kmeans)
+chisq.test(pss_sepsis$infection_unknown, pss_sepsis$cluster_kmeans)
+chisq.test(pss_sepsis$infection_viral, pss_sepsis$cluster_kmeans)
+chisq.test(pss_sepsis$infection_bacterial, pss_sepsis$cluster_kmeans)
+
+# PSS in in confirmed infection
+table(pss_sepsis$RESPSCORE)
+summary(pss_sepsis$RESPSCORE)
+table(pss_sepsis$RESPSCORE, pss_sepsis$cluster_kmeans)
+tapply(pss_sepsis$RESPSCORE, pss_sepsis$cluster_kmeans, summary)
+wilcox.test(pss$RESPSCORE, pss$cluster_kmeans)
+
+table(pss_sepsis$CVSCORE)
+summary(pss_sepsis$CVSCORE)
+table(pss_sepsis$CVSCORE, pss_sepsis$cluster_kmeans)
+tapply(pss_sepsis$CVSCORE, pss_sepsis$cluster_kmeans, summary)
+wilcox.test(pss_sepsis$CVSCORE, pss_sepsis$cluster_kmeans)
+
+table(pss_sepsis$PLTSCORE)
+summary(pss_sepsis$PLTSCORE)
+table(pss_sepsis$PLTSCORE, pss_sepsis$cluster_kmeans)
+tapply(pss_sepsis$PLTSCORE, pss_sepsis$cluster_kmeans, summary)
+wilcox.test(pss_sepsis$PLTSCORE, pss_sepsis$cluster_kmeans)
+
+table(pss_sepsis$NEUROSCORE)
+summary(pss_sepsis$NEUROSCORE)
+table(pss_sepsis$NEUROSCORE, pss_sepsis$cluster_kmeans)
+tapply(pss_sepsis$NEUROSCORE, pss_sepsis$cluster_kmeans, summary)
+wilcox.test(pss_sepsis$NEUROSCORE, pss_sepsis$cluster_kmeans)
+
+table(pss_sepsis$PSS)
+summary(pss_sepsis$PSS)
+tapply(pss_sepsis$PSS, pss_sepsis$cluster_kmeans, summary)
+wilcox.test(pss_sepsis$PSS, pss_sepsis$cluster_kmeans)
+
+# Blood results
+summary(pss_sepsis$crp_picu_adm)
+tapply(pss_sepsis$crp_picu_adm, pss_sepsis$cluster_kmeans, summary)
+wilcox.test(pss_sepsis$crp_picu_adm, pss_sepsis$cluster_kmeans)
+
+summary(pss_sepsis$crp_max)
+tapply(pss_sepsis$crp_max, pss_sepsis$cluster_kmeans, summary)
+wilcox.test(pss_sepsis$crp_max, pss_sepsis$cluster_kmeans)
+
+summary(pss_sepsis$neut_picu_adm)
+tapply(pss_sepsis$neut_picu_adm, pss_sepsis$cluster_kmeans, summary)
+wilcox.test(pss_sepsis$crp_max, pss_sepsis$cluster_kmeans)
+
+# Invasive ventilation and inotropes
+
+t <- table(pss_sepsis$ventilation)
+t
+prop.table(t)
+
+t <- table(pss_sepsis$ventilation, pss_sepsis$cluster_kmeans)
+t
+prop.table(t,2)
+chisq.test(t)
+
+t <- table(pss_sepsis$vasoactives_any)
+t
+prop.table(t)
+
+t <- table(pss_sepsis$vasoactives_any, pss_sepsis$cluster_kmeans)
+t
+prop.table(t, 2)
+chisq.test(t)
+
+# Outcomes
+
+t <- table(pss_sepsis$ventilation)
+t
+prop.table(t)
+
+t <- table(pss_sepsis$ventilation, pss_sepsis$cluster_kmeans)
+t
+prop.table(t,2)
+chisq.test(t)
+
+summary(pss_sepsis$vent_days)
+tapply(pss_sepsis$vent_days, pss_sepsis$cluster_kmeans, summary)
+wilcox.test(pss$vent_days, pss$cluster_kmeans)
+
+summary(pss_sepsis$Ventilator.free.days.at.day.30_new)
+tapply(pss_sepsis$Ventilator.free.days.at.day.30_new, pss_sepsis$cluster_kmeans, summary)
+wilcox.test(pss$Ventilator.free.days.at.day.30_new, pss$cluster_kmeans)
+
+t <- table(pss_sepsis$vent_days_30ormore)
+t
+prop.table(t)
+
+t <- table(pss_sepsis$vent_days_30ormore, pss_sepsis$cluster_kmeans)
+t
+prop.table(t,2)
+chisq.test(t)
+
+t <- table(pss_sepsis$outcome)
+t
+prop.table(t)
+
+t <- table(pss_sepsis$outcome, pss_sepsis$cluster_kmeans)
+t
+prop.table(t,2)
+chisq.test(t)
+
+pss_sepsis$vent_days_30_mortality <- 0
+pss_sepsis$vent_days_30_mortality[pss_sepsis$outcome =="Died"] <- 1
+pss_sepsis$vent_days_30_mortality[pss_sepsis$vent_days_30ormore ==1] <- 1
+
+t <- table(pss_sepsis$vent_days_30_mortality)
+t
+prop.table(t)
+
+t <- table(pss_sepsis$vent_days_30_mortality, pss_sepsis$cluster_kmeans)
+t
+prop.table(t,2)
+chisq.test(t)
+
+# summary(pss_sepsis$vent_days)
+# tapply(pss_sepsis$vent_days, pss_sepsis$cluster_kmeans, summary)
+# wilcox.test(pss_sepsis$vent_days, pss_sepsis$cluster_kmeans)
+# 
+# summary(pss_sepsis$Ventilator.free.days.at.day.30_new)
+# tapply(pss_sepsis$Ventilator.free.days.at.day.30_new, pss_sepsis$cluster_kmeans, summary)
+# wilcox.test(pss_sepsis$Ventilator.free.days.at.day.30_new, pss_sepsis$cluster_kmeans)
+# 
+# t <- table(pss_sepsis$vent_days_30ormore)
+# t
+# prop.table(t)
+# 
+# t <- table(pss_sepsis$vent_days_30ormore, pss_sepsis$cluster_kmeans)
+# t
+# prop.table(t,2)
+# chisq.test(t)
+# 
+# t <- table(pss_sepsis$outcome)
+# t
+# prop.table(t)
+# 
+# t <- table(pss_sepsis$outcome, pss_sepsis$cluster_kmeans)
+# t
+# prop.table(t,2)
+# chisq.test(t)
+
+```
+
+# Regression analysis on ventilation ≥30 days
+
+```{r, echo = F}
+# Re-ordering variables for reference values
+pss$agegp_lab <- pss$agegp
+pss$agegp_lab[pss$agegp_lab]
+pss$agegp_lab <- as.factor(pss$agegp_lab)
+
+pss$agegp_lab <- revalue(pss$agegp_lab, c("1" = "0 to <1 month", "2" = "1-11 months", "3" = "12-23 months", "4" = "24 months-4 years", "5" = "5 years-12 years", "6" = ">12 years"))
+
+pss$Main.reason.for.PICU.admission....as.established.at.discharge.death. <- as.factor(pss$Main.reason.for.PICU.admission....as.established.at.discharge.death.)
+
+pss$Main.reason.for.PICU.admission....as.established.at.discharge.death. <- factor(pss$Main.reason.for.PICU.admission....as.established.at.discharge.death., levels = c("Infection/Sepsis", "Cardiac", "Endocrine/Metabolic",  "Respiratory/Airway", "Neurological", "Trauma/Head Injury", "Other"))
+
+pss$comorbidity <- as.factor(pss$comorbidity)
+pss$comorbidity <- factor(pss$comorbidity, levels = c("None", "Cardiac", "Metabolic/endocrine", "Respiratory", "Neurological", "Haematology/Oncology", "Genetic syndrome", "Multi-system disorder", "Other"))
+
+pss$infection_type
+pss$cluster_kmeans_lab <- pss$cluster_kmeans
+
+pss$cluster_kmeans_lab[pss$cluster_kmeans_lab == 1] <-"BASIC endotype 1"
+pss$cluster_kmeans_lab[pss$cluster_kmeans_lab == 2] <-"BASIC endotype 2"
+
+## Regression analysis for vent free days 
+reg_vent_days_30ormore <- glm(pss$vent_days_30ormore ~ cluster_kmeans, data = pss, family = "binomial")
+summary(reg_vent_days_30ormore)
+
+reg_vent_days_30ormore_1 <- glm(vent_days_30ormore ~ cluster_kmeans + agegp_lab + Main.reason.for.PICU.admission....as.established.at.discharge.death. + pss$comorbidity + infection_type, data = pss, family = "binomial")
+
+summary_rounded <- round(summary(reg_vent_days_30ormore_1)$coefficients[, 1:4], 3)
+summary_rounded
+
+confint_rounded <- round(confint(reg_vent_days_30ormore_1), 2)
+confint_rounded
+```
+
+```{r, echo = F}
+
+## Regression analysis for mortality
+pss$outcome_num <- NA
+pss$outcome_num[pss$outcome =="Died"] <- 1
+pss$outcome_num[pss$outcome =="Discharged alive"] <- 0
+
+reg_mortality <- glm(outcome_num ~ cluster_kmeans, data = pss, family = "binomial")
+summary(reg_mortality)
+
+reg_mortality <- glm(outcome_num ~ cluster_kmeans + agegp_lab + Main.reason.for.PICU.admission....as.established.at.discharge.death. + comorbidity + infection_type, data = pss, family = "binomial")
+summary(reg_mortality)
+
+summary_rounded <- round(summary(reg_mortality)$coefficients[, 1:4], 3)
+summary_rounded
+
+```
+# Regression analysis for ventilation ≥30 days or mortality
+
+```{r, echo = FALSE}
+# ## Regression analysis for mortality or ventilation ≥30 days
+# reg_vent_days_30_mortality <- glm(vent_days_30_mortality ~ cluster_kmeans, data = pss, family = "binomial")
+# summary(reg_vent_days_30_mortality)
+# 
+# reg_vent_days_30_mortality <- glm(vent_days_30_mortality ~ cluster_kmeans + agegp_lab + Main.reason.for.PICU.admission....as.established.at.discharge.death. + comorbidity + infection_type, data = pss, family = "binomial") 
+# summary(reg_vent_days_30_mortality)
+# 
+# summary_rounded <- round(summary(reg_vent_days_30_mortality)$coefficients[, 1:4], 3)
+# summary_rounded
+# 
+# confint_reg_vent_days_30_mortality <- confint(reg_vent_days_30_mortality)
+# confint_rounded <- round(reg_vent_days_30_mortality, 2)
+
+```
+
+# Regression analysis: association of cluster with demographic and clinical variables
+
+```{r, echo = FALSE}
+# Recoding cluster to 0 / 1
+
+pss$cluster_kmeans_01 <- NA
+pss$cluster_kmeans_01[pss$cluster_kmeans ==1] <- 0
+pss$cluster_kmeans_01[pss$cluster_kmeans ==2] <- 1
+
+reg_cluster <- glm(cluster_kmeans_01 ~ pss$X..Gender + agegp_lab + Main.reason.for.PICU.admission....as.established.at.discharge.death. + comorbidity + infection_type, data = pss, family = "binomial")
+summary(reg_cluster)
+
+summary_rounded <- round(summary(reg_cluster)$coefficients[, 1:4], 3)
+summary_rounded
+
+confint_rounded <- round(confint(reg_cluster), 2)
+confint_rounded
+
+```
+
+# Survival analysis with mortality as the event of interest
+
+Observed time: survival –> time_mortality
+Censoring time: 30 days of PICU or discharge from PICU –> status_mortality 0 if survival to 30 days
+Event time: death –> status_mortality = 1 if death
+All as per individual
+
+```{r}
+# Calculating the observed time (for mortality) for each individual in the cohort
+
+pss$time_mortality <- 31
+pss$time_mortality <- ifelse(pss$outcome_num ==1, pss$vent_days, 139)
+tapply(pss$time_mortality, pss$outcome_num, summary)
+pss$status_mortality <- pss$outcome_num
+
+# The survival object
+
+Surv(pss$time_mortality, pss$status_mortality)
+s1_mortality <- survfit(Surv(time_mortality, status_mortality) ~ 1, data = pss)
+str(s1_mortality)
+
+# Drawing Kaplan-Meier curves
+
+g.survfit_mortality <- survfit2(Surv(time_mortality, status_mortality) ~ 1, data = pss) %>%
+  ggsurvfit() + labs( x = "days", y = "Survival probability") + add_confidence_interval() + add_risktable()
+
+g.survfit_mortality
+
+s2_mortality <- survdiff(Surv(time_mortality, status_mortality) ~ cluster_kmeans, data = pss)
+s2_mortality
+
+g.survfit_mortality <- survfit2(Surv(time_mortality, status_mortality) ~ cluster_kmeans, data = pss) %>%
+  ggsurvfit() + labs( x = "days", y = "Survival probability") + add_confidence_interval() + add_risktable()
+
+g.survfit_mortality
+
+# Cox regression 
+
+coxph_mortality_basic <- coxph(Surv(time_mortality, status_mortality) ~ cluster_kmeans, data = pss) %>% tbl_regression(exp = TRUE)
+
+coxph_mortality_basic
+
+coxph_mortality_all <- coxph(Surv(time_mortality, status_mortality) ~ cluster_kmeans + agegp_lab + Main.reason.for.PICU.admission....as.established.at.discharge.death. + comorbidity + infection_type, data = pss) %>% tbl_regression(exp = TRUE)
+
+coxph_mortality_all
+
+```
+
+# Survival analysis with ventilation >30 days as the event of interest and death as a competing risk using a subdistribution of hazards approach (since extubation and death are co-dependent)
+
+```{r}
+# Calculating the observed time for ventilation for each individual in the cohort
+
+pss$time_extubation <- pss$vent_days
+pss$time_extubation <- ifelse(pss$vent_days >=31, 31, pss$vent_days)
+pss$status_extubation <- NA
+pss$status_extubation[pss$vent_days_30ormore ==0] <- 0
+pss$status_extubation[pss$vent_days_30ormore ==1] <- 1
+pss$status_extubation[pss$outcome_num ==1] <- 2
+pss$status_extubation <- as.factor(pss$status_extubation)
+
+table(pss$status_extubation)
+
+# The survival object: cumulative incidence
+
+# Surv(pss$time_extubation, pss$status_extubation)
+# s1_extubation <- survfit(Surv(time_extubation, status_extubation) ~ 1, data = pss)
+# str(s1_extubation)
+
+cuminc(Surv(time_extubation, status_extubation) ~ 1, data = pss)
+
+cuminc(Surv(time_extubation, status_extubation) ~ 1, data = pss) %>% ggcuminc(outcome = c("1", "2")) + ylim(c(0,1)) + labs(x = "Days")  + add_confidence_interval() + add_risktable()
+
+cuminc(Surv(time_extubation, status_extubation) ~ cluster_kmeans, data = pss) %>% ggcuminc() + labs(x = "Days") + add_confidence_interval() + add_risktable()
+
+crr_extubation_all <- crr(Surv(time_extubation, status_extubation) ~ cluster_kmeans + agegp_lab + Main.reason.for.PICU.admission....as.established.at.discharge.death. + comorbidity + infection_type, data = pss) %>% tbl_regression(exp = TRUE)
+
+crr_extubation_all
+```
+
+
+```{r, echo = FALSE}
+# Ventilation >=30 days is the event
+# t <- table(pss$vent_days_30ormore, pss$cluster_kmeans)
+# prop.table(t,2)
+# chisq.test(t)
+# 
+# coxph_dur_vent <- coxph(Surv(vent_days, vent_days_30ormore)~cluster_kmeans + agegp_lab + Main.reason.for.PICU.admission....as.established.at.discharge.death. + comorbidity + infection_type, data = pss)
+# summary(coxph_dur_vent)
+# 
+# coxph_dur_vent %>% tbl_regression(exp = TRUE)
+# 
+# cz <- cox.zph(coxph_dur_vent)
+
+# plot(cz[1])
+# plot(cz[2])
+# plot(cz[3])
+# plot(cz[5])
+```
+
+
+```{r, echo = FALSE}
+# Mortality is the event
+# t <- table(pss$outcome_num, pss$cluster_kmeans)
+# prop.table(t,2)
+# chisq.test(t)
+# 
+# coxph_mortality <- coxph(Surv(vent_days, outcome_num)~cluster_kmeans + agegp_lab + Main.reason.for.PICU.admission....as.established.at.discharge.death. + comorbidity + infection_type, data = pss)
+# summary(coxph_dur_vent)
+# 
+# coxph_mortality %>% tbl_regression(exp = TRUE)
+# 
+# cz <- cox.zph(coxph_mortality)
+# 
+# plot(cz[1])
+# plot(cz[2])
+# plot(cz[3])
+# plot(cz[5])
+```
+
+# Survival curves
+```{r, echo = FALSE}
+## PICU duration #Time to event analysis where ventilation ≥30 days is the event
+
+sfit <- survfit(Surv(vent_days, outcome_num)~cluster_kmeans, data=pss)
+sfit
+summary(sfit)
+
+g.surv.vent_days <- ggsurvplot(sfit, conf.int=T, pval=F, risk.table=TRUE, xlim = c(0,31), legend.title="BASIC endotype", risk.table.height=0.5) + ylab("Invasive ventilation")
+
+
+
+
+
+
+```
+
+
+```{r}
+
+# Mortality is the event
+t <- table(pss$outcome_num, pss$cluster_kmeans) #Mortality
+prop.table(t,2)
+chisq.test(t)
+
+sfit <- survfit(Surv(vent_days, outcome_num)~cluster, data=pss)
+sfit
+summary(sfit)
+
+g.surv.vent_days <- ggsurvplot(sfit, conf.int=T, pval=F, risk.table=TRUE, xlim = c(0,28), legend.title="BASIC endotype", risk.table.height=0.5) + ylab("Invasive ventilation")
+
+ggsurvplot(sfit, conf.int=T, pval=F, risk.table=TRUE,xlim = c(0,28),
+           risk.table.height=.2) + ylab("Survival")
+
+grid.draw.ggsurvplot <- function(x){
+  survminer:::print.ggsurvplot(x, newpage = FALSE)
+}
+
+ggsave("g.surv.discharge_d.png", g.surv.discharge_d, height = 8, width = 8)
+
+# Competing risk analysis
+
+
+```
+
+# Survival curves
+
+```{r, echo = FALSE}
+pss.dates <- read.csv("/[Directory]/BASIC data dates check.csv")
+# basic.dates <- merge(basic.dates, basic, by.x = "study_id")
+# basic.dates <- subset(basic.dates, select = c("study_id","retr_picuadmdate", "disch_dttime"))
+# write.csv(basic.dates, "/Users/michaelcarter/Desktop/basic.dates.csv")
+
+
+# Practice data
+# lung <- data(cancer, package="survival")
+
+# Endpoints: Ventilator free days / PICU free days
+
+# Covariates in the regression model: Cluster assigment / Age / Sex / Reason for PICU admission / Infection status / Comorbidity
+
+# basic$cluster <- basic$Cluster.assignment
+# basic$age <- basic$Age.group
+# basic$sex <- basic$Gender
+# basic$picu_reason <- basic$Reason.for.PICU.admission
+# basic$infection <- basic$Infection.status
+# basic$comorbidity <- basic$Have.comorbidity
+# basic$dur_picu_days <- basic$Duration.PICU.days
+# basic$dur_vent_days <- basic$Duration.ventilation.days
+
+# basic$status <- NA
+# basic$status[basic$Discharge.status == "Discharged alive"] <- 2
+# basic$status[basic$Discharge.status == "Died"] <- 1
+
+# basic$status_dur_vent <- basic$status
+# table(basic$status_dur_vent, basic$status)
+# basic$status_dur_vent[basic$dur_vent_days >30] <- 1
+# table(basic$status_dur_vent, basic$status)
+# 
+# basic$status_dur_picu <- basic$status
+# table(basic$status_dur_picu, basic$status)
+# basic$status_dur_picu[basic$dur_picu_days >30] <- 1
+# table(basic$status_dur_picu, basic$status)
+# 
+# basic$extubation_d <- 31-basic$vent_fd
+# basic$discharge_d <- 31-basic$picu_fd
+# 
+# basic$Ventilator.free.days <- NULL
+# basic$PICU.free.days <- NULL
+# basic$Cluster.assignment <- NULL
+# basic$Age.group <- NULL
+# basic$Reason.for.PICU.admission <- NULL
+# basic$Infection.status <- NULL
+# basic$Have.comorbidity <- NULL
+# basic$Duration.PICU.days <- NULL
+# basic$Duration.ventilation.days <- NULL
+# 
+# basic <- as_tibble(basic)
+
+#### Cleaning data ####
+
+# Ventilation free days easily completed (as simple measurement of duration of ventilation available for all)
+# PICU free days 
+
+# Re-ordering variables for reference values
+
+# basic$age <- factor(basic$age, levels = c("0 - <1 month", "1 - 11 months", "12 - 23 months", "24 months - 4 years", "5 years - 12 years", ">12 years"))
+
+# as.factor(basic$picu_reason)
+# basic$picu_reason <- factor(basic$picu_reason, levels = c("Infection/Sepsis", "Respiratory/Airway", "Neurological", "Cardiac", "Trauma/Head Injury", "Endocrine/Metabolic", "Other"))
+
+# basic$infection <- factor(basic$infection, c("non-infectious", "Infection type unknown", "viral infection", "bacterial infection"))
+# 
+# basic$Neuro.comorbidity <- as.factor(basic$Neuro.comorbidity)
+# basic$Neuro.comorbidity <- factor(basic$Neuro.comorbidity, levels = c("Unchecked", "Checked"))
+# 
+# basic$Cardiac.comorbidity<- as.factor(basic$Cardiac.comorbidity)
+# basic$Cardiac.comorbidity <- factor(basic$Cardiac.comorbidity, levels = c("Unchecked", "Checked"))
+# 
+# basic$Haematologic.oncologic.comorbidity<- as.factor(basic$Haematologic.oncologic.comorbidity)
+# basic$Haematologic.oncologic.comorbidity <- factor(basic$Haematologic.oncologic.comorbidity, levels = c("Unchecked", "Checked"))
+# 
+# basic$cluster[basic$cluster == 1] <-"BASIC endotype 1"
+# basic$cluster[basic$cluster == 2] <-"BASIC endotype 2"
+# 
+# basic$cluster <- as.factor(basic$cluster)
+# basic$cluster <- factor(basic$cluster, levels = c("BASIC endotype 2", "BASIC endotype 1"))
+
+#### Survival curves and Cox PH
+table(pss$outcome_num, pss$vent_days, exclude = F)
+
+## Ventilation #Time to event analysis where extubation is the event
+sfit <- survfit(Surv(vent_days, outcome_num)~1, data=pss)
+sfit
+summary(sfit)
+
+ggsurvplot(sfit, conf.int=T, pval=F, risk.table=TRUE,xlim = c(0,28),
+           risk.table.height=.2) + ylab("Survival")
+
+grid.draw.ggsurvplot <- function(x){
+  survminer:::print.ggsurvplot(x, newpage = FALSE)
+}
+```
+
+
+```{r, echo = FALSE}
+# By cluster membership
+table(pss$cluster_kmeans)
+prop.table(table(pss$cluster_kmeans))
+
+tapply(pss$vent_days, pss$cluster_kmeans, summary)
+
+sfit <- survfit(Surv(vent_days, outcome_num)~cluster_kmeans, data=pss)
+sfit
+summary(sfit)
+
+g.surv.extubation_d <- ggsurvplot(sfit, conf.int=T, pval=F, risk.table=TRUE,
+                                  legend.labs=c("2", "1"), legend.title="BASIC endotype", 
+                                  risk.table.height=.2) + ylab("Proportion intubated")
+
+grid.draw.ggsurvplot <- function(x){
+  survminer:::print.ggsurvplot(x, newpage = FALSE)
+}
+
+ggsave("g.surv.extubation_d.png", g.surv.extubation_d, height = 8, width = 8)
+```
+
+
+```{r, echo = FALSE}
+
+
+
+```
+
+# Competing risk analysis
+
+```{r, echo = F}
+
+
+
+```
+
+
+
+
+
+
+# Running GSEA on BASIC endotypes
+
+```{r}
+# Reimporting data via Lumi in order to run GSEA. The reason is that I need untransformed values to enter DESeq, rather than the standard log2FC that are used above. This is because DESeq will do its own log2FC calculation (and I don't want log2FC or log2FC values).
+
+files.list <- list.files(path = "/[Directory]/BASIC_array_endotypes/BASIC endotypes manuscript/Raw data/", pattern = NULL, all.files = FALSE, full.names = TRUE, recursive = FALSE, ignore.case = FALSE, include.dirs = FALSE, no.. = FALSE)
+
+# Compiling with Lumi QC and log2 transformation
+
+compiled.batch.nolog2 <- lumiR.batch(files.list, convertNuID = FALSE, lib.mapping = NULL, detectionTh = 0.05, QC = TRUE, transform = c('none'), sampleInfoFile = NULL, verbose = TRUE)
+
+# Normalisation with robust spline normalisation
+
+compiled.batch.nolog2.rsn <- lumiN(compiled.batch.nolog2, method = "rsn")
+# save(compiled.batch.rsn, file = "compiled.batch.rsn.Rdata")
+
+# compiled.batch.rsn <- load("/[Directory]/BASIC_array_endotypes/BASIC endotypes manuscript/Data/compiled.batch.rsn.Rdata")
+
+## pulling out probes that have non zero expression data 
+
+exp.set.nolog2 <- exprs(compiled.batch.nolog2.rsn)
+
+presentCount.nolog2 <- detectionCall(compiled.batch.nolog2)
+batch.N.nolog2 <- exp.set.nolog2[presentCount.nolog2 > 0,]
+probeList <- rownames(compiled.batch.nolog2)
+
+e.set.nolog2 <- batch.N.nolog2
+
+e.set.df.nolog2 <- as.data.frame(e.set.nolog2)
+
+new_order = sort(colnames(e.set.nolog2))
+e.set.nolog2 <- e.set.nolog2[, new_order]
+
+e.set_colnames.nolog2 <- colnames(e.set.nolog2)
+e.set_colnames.nolog2 <- gsub("IC ", "", as.character(e.set_colnames.nolog2))
+
+colnames(e.set.nolog2) <- e.set_colnames.nolog2
+head(e.set.nolog2)
+
+e.set.nolog2 <- e.set.nolog2[, !colnames(e.set.nolog2) %in% c("BAS1611", "BAS1220")]
+dim(e.set.nolog2)
+e.set.nolog2 <- e.set.nolog2[rownames(e.set.nolog2) %in% colnames(test.data),]
+dim(e.set.nolog2) # Limited the dataset to the same (top 15% variable) probes used in the clustering analysis
+
+id <- colnames(e.set.nolog2)
+cluster <- transposed.e.set.top.clust[,4565]
+
+probe_ids <- rownames(e.set.nolog2)
+
+x <- AnnotationDbi::select(illuminaHumanv4.db,
+        keys = probe_ids, 
+        columns="SYMBOL",
+        keytype="PROBEID")
+
+y <- e.set.nolog2
+ 
+colnames(y)
+dim(y)
+dim(x)
+ 
+x <- x[!is.na(x$SYMBOL),]
+dim(x) # Removed probes that have no gene ID attached
+ 
+x.dup <- duplicated(x$SYMBOL)
+table(x.dup) # 1222 duplicated gene symbols
+ 
+e.set.nolog2.symbols <- y
+
+rownames(e.set.nolog2.symbols) <- plyr::mapvalues(rownames(e.set.nolog2.symbols), from = x$PROBEID, to = x$SYMBOL)
+
+dim(e.set.nolog2.symbols)
+
+e.set.nolog2.symbols.ave <- avereps(e.set.nolog2.symbols, ID=rownames(e.set.nolog2.symbols))
+dim(e.set.nolog2.symbols.ave) # Averaged the expression values of duplicate probes (note that this is Cano-Gomez 2022)
+
+e.set.nolog2.symbols.ave <- t(e.set.nolog2.symbols.ave)
+dim(e.set.nolog2.symbols.ave) # Transposed again so that the dataframe has gene symbols across the colnames
+
+e.set.nolog2.symbols.ave <- e.set.nolog2.symbols.ave[, !grepl("ILMN_", colnames(e.set.nolog2.symbols.ave))]
+dim(e.set.nolog2.symbols.ave) # Dropping non-annotated probes
+
+# # Calculating log2FC values for data
+# dim(e.set.basic.symbols.ave)
+# head(e.set.basic.symbols.ave[1:5,1:5])
+# row.names(e.set.basic.symbols.ave) <- id
+# 
+# e.set.basic.symbols.ave.trans <- t(e.set.basic.symbols.ave)
+# head(e.set.basic.symbols.ave.trans[1:5,1:5])
+
+#### Creating a DESeq object to carry through to GSEA and Cibersort #### https://www.bioconductor.org/packages/release/bioc/vignettes/DESeq2/inst/doc/DESeq2.html#standard-workflow
+
+library(fgsea)
+library(dplyr)
+library(goseq)
+library(ggplot2)
+library(DESeq2)
+library(AnnotationDbi)
+library(org.Hs.eg.db)
+library(clusterProfiler)
+library(apeglm)
+
+cts <- as.data.frame(e.set.nolog2.symbols.ave)
+cts <- cts*10000
+dim(cts)
+cts <- lapply(cts, as.integer)
+cts <- as.data.frame(cts)
+row.names(cts) <- row.names(e.set.nolog2.symbols.ave)
+
+condition <- cluster
+coldata <- as.data.frame(condition)
+coldata$condition <- as.factor(coldata$condition)
+
+dim(cts)
+cts <- t(cts)
+dim(cts)
+dim(coldata)
+
+dds <- DESeqDataSetFromMatrix(countData = cts,
+                              colData = coldata,
+                              design= ~ condition)
+#### Taking these data into Imperial remote server as insufficient computing on laptop to follow this through. This will encompass both GSEA and Cibersort. ####
+basic_dds <- dds
+
+saveRDS(basic_dds, "/[Directory]/BASIC_array_endotypes/BASIC endotypes manuscript/Data/basic_dds.rds")
+
+##############
+
+dds <- DESeq(dds)
+resultsNames(dds) # lists the coefficients
+res <- results(dds, name="condition_2_vs_1")
+# or to shrink log fold changes association with condition:
+res <- lfcShrink(dds, coef="condition_2_vs_1", type="apeglm")
+
+#### Recapitulating the GSEA for SIFIC to check data types etc ####
+
+
+
+# Loading data
+
+load("/Users/michaelcarter/Dropbox/Academic Clinical Lectureship/Academic training/Mass cytometry SIFIC Evelina/Gene_sets/Annotated_Results_LvV.RData")
+load("/Users/michaelcarter/Dropbox/Academic Clinical Lectureship/Academic training/Mass cytometry SIFIC Evelina/Gene_sets/mouse_H_v5.RData")
+
+dim(shrinkLvV)
+shrinkLvV$Entrez
+colnames(shrinkLvV)
+row.names(shrinkLvV)
+
+```
+Age, reason for admission and BASIC endotype
+
+```{r}
+
+ggplot(pss, aes(x = pss$Final.reason.for.PICU.admission)) + geom_violin()
+
+```
+
+Outcome (simple)
+
+```{r}
+
+```
+
+Outcome (regression analysis)
+
+```{r}
+
+```
+
+Outcome (competing risk analysis)
+
+```{r}
+
+```
+
+# Limitation to patients with suspected infection
+
+This is needed for analysis of the BASIC data in the context of the time-series data (only patients with suspected infection) and external validation with the RAPIDS cohort and SRS StratifieR 
+
+Clinical data for supplementary table
+```{r}
+
+```
+
+# Integration of time point analysis for subset of samples
+
+1. Alignment of RNA-seq data to microarray data from the original BASIC cohort. Done using canonical correlation (after Cano-Gomez et al. 2022)
+
+```{r}
+
+```
+
+2. Analysis of movement between endotypes by time in the BASIC RNA-seq data
+
+```{r}
+
+```
+
+# Exploration of the overlap with SRS using StratifieR
+
+```{r}
+
+```
+
+
+
+
+
+## RESULTS
+
+# Table 1. 
+```{r pressure, echo=FALSE}
+
+
+
+```
+
+
+# Figure 1. Recruitment to the BASIC cohort and micro-array analysis
+```{r pressure, echo=FALSE}
+plot(pressure)
+```
+
+
+# Figure 2. Derivation of BASIC endotypes
+
+# a, Dendrogram of BASIC endotype derivation
+```{r pressure, echo=FALSE}
+
+
+
+plot(pressure)
+```
+
+# b, Three dimensional principal component plot
+```{r pressure, echo=FALSE}
+
+
+
+plot(pressure)
+```
+
+
+# c, Results of cross-validation of BASIC endotypes
+```{r pressure, echo=FALSE}
+
+
+
+plot(pressure)
+```
+
+
+# d, Mortality by BASIC endotype
+```{r pressure, echo=FALSE}
+
+
+
+plot(pressure)
+```
+
+# e, Kaplan-Meier plot of proportion of children still intubated by BASIC endotype
+```{r pressure, echo=FALSE}
+
+
+
+plot(pressure)
+```
+
+# f, Distribution of Phoenix Sepsis Scores in all patients (regardless of infection status) by BASIC endotype
+```{r pressure, echo=FALSE}
+
+
+
+plot(pressure)
+```
+
+
+# Supplementary Figure. Kaplan-Meier plot of proportion of children still on PICU by BASIC endotype
+```{r pressure, echo=FALSE}
+
+
+
+plot(pressure)
+```
+
+
+# Table 2. Regression analysis for duration of ventilation and duration of PICU admission by BASIC endotype membership.
+```{r pressure, echo=FALSE}
+
+
+
+plot(pressure)
+```
+
+
+# Table 3. Hazard ratio for extubation 
+```{r pressure, echo=FALSE}
+
+
+
+plot(pressure)
+```
+
+
+# Supplementary. Hazard ratio for discharge from PICU
+```{r pressure, echo=FALSE}
+
+
+
+plot(pressure)
+```
+
+
+# Figure 3. Biological comparison between endotypes and between syndromes
+
+# a, Principal component analysis of BASIC endotypes and clinical syndrome  
+
+```{r pressure, echo=FALSE}
+plot(pressure)
+```
+
+# b, Upset plot of overlap between BASIC endotype and clinical syndrome 
+
+```{r pressure, echo=FALSE}
+plot(pressure)
+```
+
+# c, Pathways associated with membership of BASIC endotype
+
+```{r pressure, echo=FALSE}
+plot(pressure)
+```
+
+# d, Cibersort analysis of cell populations by BASIC endotype
+
+```{r pressure, echo=FALSE}
+plot(pressure)
+```
+
+
+# e, Circos plot showing clinical syndrome, endotype and shared 
+
+```{r pressure, echo=FALSE}
+plot(pressure)
+```
+
+
+# Figure 4. Comparison with pre-existing transcriptomic scores
+
+# a, Upset plot of SRS by BASIC endotype
+
+```{r pressure, echo=FALSE}
+plot(pressure)
+```
+
+# b, Upset plot of Wong Endotype by BASIC endotype
+
+```{r pressure, echo=FALSE}
+plot(pressure)
+```
+
+# c, Upset plot of Wong Endotype by BASIC endotype
+
+```{r pressure, echo=FALSE}
+plot(pressure)
+```
+
+# c, Upset plot of Wong Endotype by BASIC endotype
+
+```{r pressure, echo=FALSE}
+plot(pressure)
+```
+
+
+
+# Supplementary figure. Upset plots when BASIC cohort restricted to patients meeting PSS criteria for sepsis
+
+```{r pressure, echo=FALSE}
+plot(pressure)
+```
+
+
+
+# Additional variables
+t <- table(pss$Approximate.duration.of.symptoms, pss$cluster_kmeans)
+t
+prop.table(t,2)
+wilcox.test(pss$cluster, pss$Approximate.duration.of.symptoms)
+
+tapply(pss$PSS, pss$cluster)
+t.test(pss$PSS ~ pss$cluster)
+
+tapply(pss$RESPSCORE, pss$Confirmed.or.suspected.infection, summary)
+t.test(pss$RESPSCORE ~ pss$Confirmed.or.suspected.infection)
+
+tapply(pss$CVSCORE, pss$Confirmed.or.suspected.infection, summary)
+t.test(pss$CVSCORE ~ pss$Confirmed.or.suspected.infection)
+
+tapply(pss$PLTSCORE, pss$Confirmed.or.suspected.infection, summary)
+t.test(pss$PLTSCORE ~ pss$Confirmed.or.suspected.infection)
+
+tapply(pss$NEUROSCORE, pss$Confirmed.or.suspected.infection, summary)
+t.test(pss$NEUROSCORE ~ pss$Confirmed.or.suspected.infection)
+
+260/444
+
+pss_inf$PSS2 <- NA
+pss_inf$PSS2[pss_inf$PSS <2] <- 0
+pss_inf$PSS2[pss_inf$PSS >=2] <- 1
+
+t <- table(pss_inf$PSS2, pss_inf$agegp)
+t
+prop.table(t,2)
+
+chisq.test(pss_inf$agegp, pss_inf$PSS2)
+
+pss_inf$PSS2_shock <- 0
+pss_inf$PSS2_shock[pss_inf$PSS >=2 & pss_inf$CVSCORE >=1] <- 1
+
+t <- table(pss_inf$PSS2_shock, pss_inf$PSS2)
+t
+prop.table(t,2)
+
+t <- table(pss_inf$PSS2_shock[pss_inf$PSS2 ==1])
+t
+prop.table(t)
+
+tapply(pss_inf$CVSCORE, pss_inf$PSS2_shock, summary)
+
+pss_inf$agegp_neonate <- 0
+pss_inf$agegp_neonate[pss_inf$agegp ==1] <- 1
+table(pss_inf$agegp, pss_inf$agegp_neonate)
+
+chisq.test(pss_inf$agegp_neonate, pss_inf$PSS2)
+
+pss_inf$Clinical.syndrome_septicshock <- 0
+pss_inf$Clinical.syndrome_septicshock[pss_inf$Clinical.syndrome =="Septic Shock"] <- 1
+table(pss_inf$Clinical.syndrome_septicshock, pss_inf$PSS2)
+chisq.test(pss_inf$Clinical.syndrome_septicshock, pss_inf$PSS2)
+tapply(pss_inf$PSS, pss_inf$Clinical.syndrome_septicshock, summary)
+
+pss_inf$Clinical.syndrome_shock <- 0
+pss_inf$Clinical.syndrome_shock[pss_inf$Clinical.syndrome =="Toxic shock syndrome"] <- 1
+pss_inf$Clinical.syndrome_shock[pss_inf$Clinical.syndrome =="Septic Shock"] <- 1
+t <- table(pss_inf$Clinical.syndrome_shock, pss_inf$PSS2)
+t
+chisq.test(t)
+
+tapply(pss_inf$CVSCORE, pss_inf$Clinical.syndrome_shock, summary)
+kruskal.test(pss_inf$CVSCORE, pss_inf$Clinical.syndrome_shock)
+
+t <- matrix(c(162,260, 14, 193), ncol = 2)
+t
+chisq.test(t)
+
+pss_inf$definite.bacterial <- 0
+pss_inf$definite.bacterial[pss_inf$Final.classification =="Definite bacterial"] <- 1
+table(pss_inf$definite.bacterial, pss_inf$Final.classification)
+
+t <- table(pss_inf$definite.bacterial, pss_inf$PSS2)
+t
+chisq.test(t)
+
+pss_inf$definite.viral <- 0
+pss_inf$definite.viral[pss_inf$Final.classification =="Definite viral"] <- 1
+table(pss_inf$definite.viral, pss_inf$Final.classification)
+
+t <- table(pss_inf$definite.viral, pss_inf$PSS2)
+t
+chisq.test(t)
+
+t <- table(pss_inf$Invasive.ventilation.via.endotracheal.tube..choice.During.CATS.retrieval..x, pss_inf$PSS2)
+t
+chisq.test(t)
+
+t <- matrix(c(255,260, 177, 193), ncol = 2)
+t
+chisq.test(t)
+
+tapply(pss_inf$pimscore, pss_inf$PSS2, summary)
+kruskal.test(pss_inf$pimscore, pss_inf$PSS2)
+
+pss_inf[pss_inf$outcome_num ==1 & pss_inf$PSS ==0,]
